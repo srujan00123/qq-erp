@@ -1,0 +1,98 @@
+name: Build and Deploy to Coolify
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/srujan00123/qq-erp
+  CACHE_REF: ghcr.io/srujan00123/qq-erp:buildcache
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare tags
+        id: prep
+        run: |
+          echo "date_tag=$(date +%Y%m%d-%H%M%S)" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          secret-files: |
+            apps_json=apps.json
+          secrets: |
+            github_token=${{ secrets.APPS_PRIVATE_TOKEN }}
+          build-args: |
+            FRAPPE_BRANCH=develop
+            # Bust the bench-init layer only when apps.json changes,
+            # not every commit. Without this we re-clone all apps
+            # on every push (~10+ min wasted vs. cached layer reuse).
+            CACHE_BUST=${{ hashFiles('apps.json') }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:develop
+            ${{ env.IMAGE_NAME }}:develop-${{ steps.prep.outputs.date_tag }}
+            ${{ env.IMAGE_NAME }}:develop-${{ steps.prep.outputs.sha_tag }}
+          cache-from: type=registry,ref=${{ env.CACHE_REF }}
+          cache-to: type=inline
+
+      - name: Trigger Coolify deploy
+        env:
+          COOLIFY_WEBHOOK_URL: ${{ secrets.COOLIFY_WEBHOOK_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+        run: |
+          if [ -z "$COOLIFY_WEBHOOK_URL" ] || [ -z "$COOLIFY_TOKEN" ]; then
+            echo "::error::COOLIFY_WEBHOOK_URL or COOLIFY_TOKEN secret is not set"
+            exit 1
+          fi
+          # Strip any whitespace or stray CR/LF that may have slipped into the secret
+          url=$(printf '%s' "$COOLIFY_WEBHOOK_URL" | tr -d '[:space:]')
+          # Sanity print: scheme + host only, never the full URL or token
+          scheme=$(printf '%s' "$url" | sed -E 's#^([a-z]+)://.*#\1#')
+          host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://([^/?]+).*#\1#')
+          echo "Calling Coolify deploy webhook: scheme=$scheme host=$host url_length=${#url}"
+          response=$(curl -sS -o /tmp/coolify_response.json -w "%{http_code}" \
+            -X GET --url "$url" \
+            -H "Authorization: Bearer $COOLIFY_TOKEN")
+          echo "Coolify response (HTTP $response):"
+          cat /tmp/coolify_response.json || true
+          echo
+          if [ "$response" -lt 200 ] || [ "$response" -ge 300 ]; then
+            exit 1
+          fi
